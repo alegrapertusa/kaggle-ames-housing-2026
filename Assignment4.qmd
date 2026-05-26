@@ -1,0 +1,1200 @@
+---
+title: "Ames Housing Price Prediction: Final Competition Report"
+subtitle: "Machine Learning Assignment - Kaggle Competition"
+author: 
+   - Alegra Pertusa 
+   - Sergio Manrique 
+date: last-modified
+fontsize: 10pt
+format:
+  # pdf:
+  #   geometry:
+  #     - margin=1in
+  #   monofont: "Courier New"
+  #   monofontoptions: "Scale=0.7" #
+  html:
+    theme: cosmo 
+    toc: true
+    code-fold: false
+    embed-resources: true 
+  docx: default
+bibliography: references.bib
+cite-method: citeproc
+reference-section-title: References
+---
+
+```{r}
+#| echo: false
+#| message: false
+#| warning: false
+
+library(tidyverse)
+library(caret)
+library(gt)
+library(skimr)
+library(recipes)
+library(xgboost)
+library(ggplot2)
+library(corrplot)
+library(dplyr)
+library(ggcorrplot)
+library(SHAPforxgboost)
+library(h2o)
+options(readr.show_col_types = FALSE)
+ames2_train <- read_csv("train.csv")
+ames_test <- read_csv("test.csv")
+
+```
+
+
+
+
+## Introduction
+
+This report documents the development of a predictive model for the Ames Housing dataset as part of the Kaggle competition. The primary objective was to minimize the Root Mean Squared Logarithmic Error (RMSLE) on house price predictions.
+
+Our modelling strategy followed three stages: exploratory analysis and preprocessing combined with feature engineering and selection, model experimentation including gradient boosting and AutoML approaches and manual ensemble methods to combine the strongest models.
+
+------------------------------------------------------------------------
+
+## Exploratory Data Analysis (EDA)
+
+This section will be divided into the categorical columns and the numerical ones.
+
+### Categorical Columns
+
+```{r}
+  
+ames2_train |> 
+  select(where(is.character)) |> 
+  colnames()
+
+```
+These are all the columns that contain categorical values with multiple levels. 
+
+First, we examined the frequency distribution of the levels in the MS_SubClass variable in order to determine how to preprocess this column.
+
+```{r}
+#| echo: false
+
+# 1. Prepare the data
+ames2_plot_data <- ames2_train |>
+  count(MS_SubClass) |>
+  arrange(desc(n)) |>
+  mutate(
+    MS_SubClass = factor(MS_SubClass, levels = MS_SubClass),
+    cum_pct = cumsum(n) / sum(n) * 100
+  )
+
+# 2. Find positions
+p50 <- which(ames2_plot_data$cum_pct >= 50)[1]
+p75 <- which(ames2_plot_data$cum_pct >= 75)[1]
+p95 <- which(ames2_plot_data$cum_pct >= 95)[1]
+
+# 3. Plot with fixes for clipping
+ggplot(ames2_plot_data, aes(x = MS_SubClass, y = n)) +
+  geom_col(fill = "steelblue", color = "white") +
+  geom_vline(xintercept = c(p50, p75, p95), 
+             linetype = "dashed", color = "red", linewidth = 1) +
+  # Fixed: Lowered the 'y' slightly and adjusted vjust to prevent top-clipping
+  annotate("text", x = p50, y = max(ames2_plot_data$n), label = "50%",
+           color = "red", angle = 90, vjust = 1.5, hjust = 1.1) +
+  annotate("text", x = p75, y = max(ames2_plot_data$n), label = "75%",
+           color = "red", angle = 90, vjust = 1.5, hjust = 1.1) +
+  annotate("text", x = p95, y = max(ames2_plot_data$n), label = "95%",
+           color = "red", angle = 90, vjust = 1.5, hjust = 1.1) +
+  labs(
+    title = "Frequency of MS_SubClass",
+    subtitle = "Red lines indicate cumulative % of total properties",
+    x = "MS_SubClass (Ordered by Frequency)",
+    y = "Count"
+  ) +
+  coord_cartesian(clip = "off") + 
+  theme_minimal() +
+  theme(
+    # Fixed: Added a margin to the left and bottom to prevent long label cut-off
+    plot.margin = margin(t = 20, r = 10, b = 10, l = 80, unit = "pt"),
+    axis.text.x = element_text(angle = 45, vjust = 1, hjust = 1)
+  )
+```
+Analysis of the distribution shows that a small number of levels account for the vast majority of observations. In fact, fewer than half of the levels represent more than 95% of the data. This finding suggests that when applying one-hot encoding to this column, we can retain only the most frequent levels (the first 12, which account for 95% of the observations) and group the remaining levels into a new category called "Other".
+
+#### Example for categorical column
+```{r}
+# First, we identify the most common levels in the dataset and order them from most frequent to least frequent.
+
+ames2_train |> count(MS_SubClass) |> arrange(-n) |> slice_head(n = 10) |> gt()
+```
+Here are the real values of the previous chart.
+
+```{r}
+#| echo: false
+
+
+
+ames_train_final_2 <- ames2_train |> mutate(MS_SubClass_2 =
+                      case_when(
+          str_detect(MS_SubClass, 'One_Story_1946_and_Newer_All_Styles') 
+          ~ 'One_Story_1946_and_Newer_All_Styles',
+          str_detect(MS_SubClass, 'Two_Story_1946_and_Newer') 
+          ~ 'Two_Story_1946_and_Newer',
+          str_detect(MS_SubClass, 'One_Story_PUD_1946_and_Newer') 
+          ~ 'One_Story_PUD_1946_and_Newer',
+          str_detect(MS_SubClass, 'One_Level_Condo_1946_and_Newer') 
+          ~ 'One_Level_Condo_1946_and_Newer',
+          str_detect(MS_SubClass, 'One_and_Half_Story_Finished_All_Ages') 
+          ~ 'One_and_Half_Story_Finished_All_Ages',
+          str_detect(MS_SubClass, 'Split_or_Multilevel') 
+          ~ 'Split_or_Multilevel',
+          str_detect(MS_SubClass, 'Two_Level_Condo_1946_and_Newer') 
+          ~ 'Two_Level_Condo_1946_and_Newer',
+          str_detect(MS_SubClass, 'One_Story_1945_and_Older') 
+          ~ 'One_Story_1945_and_Older',
+          str_detect(MS_SubClass, 'Two_Story_PUD_1946_and_Newer') 
+          ~ 'Two_Story_PUD_1946_and_Newer',
+          str_detect(MS_SubClass, 'Two_Story_1945_and_Older') 
+          ~ 'Two_Story_1945_and_Older',
+          str_detect(MS_SubClass, 'Duplex_All_Styles_and_Ages') 
+          ~ 'Duplex_All_Styles_and_Ages',
+          str_detect(MS_SubClass, 'Two_Family_conversion_All_Styles_and_Ages') 
+          ~ 'Two_Family_conversion_All_Styles_and_Ages',
+
+          TRUE ~ as.character('Other')))
+```
+
+
+```{r}
+# Next,  we apply the list to create a new column to do one-hot encoding
+ames_test_final_2 <- ames_test |> mutate(MS_SubClass_2 = case_when(
+  
+  str_detect(MS_SubClass, 'One_Story_1946_and_Newer_All_Styles') ~ 'One_Story_1946_and_Newer_All_Styles',
+  str_detect(MS_SubClass, 'Two_Story_1946_and_Newer') ~ 'Two_Story_1946_and_Newer',
+  str_detect(MS_SubClass, 'One_Story_PUD_1946_and_Newer') ~ 'One_Story_PUD_1946_and_Newer',
+  str_detect(MS_SubClass, 'One_Level_Condo_1946_and_Newer') ~ 'One_Level_Condo_1946_and_Newer',
+  str_detect(MS_SubClass, 'One_and_Half_Story_Finished_All_Ages') ~ 'One_and_Half_Story_Finished_All_Ages',
+  str_detect(MS_SubClass, 'Split_or_Multilevel') ~ 'Split_or_Multilevel',
+  str_detect(MS_SubClass, 'Two_Level_Condo_1946_and_Newer') ~ 'Two_Level_Condo_1946_and_Newer',
+  str_detect(MS_SubClass, 'One_Story_1945_and_Older') ~ 'One_Story_1945_and_Older',
+  str_detect(MS_SubClass, 'Two_Story_PUD_1946_and_Newer') ~ 'Two_Story_PUD_1946_and_Newer',
+  str_detect(MS_SubClass, 'Two_Story_1945_and_Older') ~ 'Two_Story_1945_and_Older',
+  str_detect(MS_SubClass, 'Duplex_All_Styles_and_Ages') ~ 'Duplex_All_Styles_and_Ages',
+  str_detect(MS_SubClass, 'Two_Family_conversion_All_Styles_and_Ages') ~ 'Two_Family_conversion_All_Styles_and_Ages',
+          TRUE ~ as.character('Other')))
+
+ames_recipe <- recipe(Sale_Price ~ ., data = ames_train_final_2) |>
+  step_dummy(MS_SubClass_2, one_hot = FALSE) # We keep it at false so n-1 columns are created 
+
+# We use this very useful tool to apply the changes
+# of the one-hot encoding to both test and train
+
+ames_recipe_prepped <- prep(ames_recipe)
+
+ames_train_final_2 <- bake(ames_recipe_prepped, new_data = ames_train_final_2)
+ames_test_final_2 <- bake(ames_recipe_prepped, new_data = ames_test_final_2)
+
+ames_train_final_2 <- ames_train_final_2 |> select(-MS_SubClass)
+ames_test_final_2 <- ames_test_final_2 |> select(-MS_SubClass)
+```
+
+#### Second example of categorical column
+
+```{r}
+
+ames2_train |> count(Garage_Type) |> arrange(-n) |> gt()
+
+```
+A similar approach was applied here. However, since we wanted to retain all levels except two rare categories, the preprocessing was slightly modified.
+
+```{r}
+ames_train_final_2 <- ames_train_final_2 |> mutate(Garage_Type_2 = 
+                      case_when(
+                str_detect(Garage_Type, 'More_Than_Two_Types') ~ 'Other',
+                str_detect(Garage_Type, 'CarPort') ~ 'Other',
+                TRUE ~ as.character(Garage_Type)))
+
+ames_test_final_2 <- ames_test_final_2 |> mutate(Garage_Type_2 = 
+                      case_when(
+                str_detect(Garage_Type, 'More_Than_Two_Types') ~ 'Other',
+                str_detect(Garage_Type, 'CarPort') ~ 'Other',
+                TRUE ~ as.character(Garage_Type)))
+
+
+ames_recipe <- recipe(Sale_Price ~ ., data = ames_train_final_2) |>
+  step_dummy(Garage_Type_2, one_hot = FALSE)
+
+ames_recipe_prepped <- prep(ames_recipe)
+
+ames_train_final_2 <- bake(ames_recipe_prepped, new_data = ames_train_final_2)
+
+ames_test_final_2 <- bake(ames_recipe_prepped, new_data = ames_test_final_2)
+
+ames_train_final_2 <- ames_train_final_2 |> select(-Garage_Type)
+
+ames_test_final_2 <- ames_test_final_2 |> select(-Garage_Type)
+
+```
+
+
+
+The rest of the EDA and processing of the categorical columns follow a uniform pipeline (available in the raw .qmd code) except for the column Central_Air. 
+
+#### Processing of Central_Air
+
+Looking at its distribution we see that it is a binary column, to process this we are going to create a simple flag that says 1 when there is central air and 0 otherwise. 
+
+```{r}
+
+ames2_train |> count(Central_Air) |> arrange(-n) |> gt()
+
+# Creation of said flag
+ames_train_final_2 <- ames_train_final_2 |> 
+  mutate(Central_Air = if_else(Central_Air == "Y", 1, 0))
+
+```
+
+
+
+```{r}
+#| echo: false
+
+
+######################## MS_Zoning ########################
+
+ames_train_final_2 <- ames_train_final_2 |> mutate(MS_Zoning_2 =
+                      case_when(
+                str_detect(MS_Zoning, 'RL') ~ 'RL',
+                str_detect(MS_Zoning, 'F-PRD') ~ 'F-PRD',
+                str_detect(MS_Zoning, 'F-VR') ~ 'F-VR',
+                str_detect(MS_Zoning, 'RM') ~ 'RM',
+                str_detect(MS_Zoning, 'UCRM') ~ 'UCRM',
+                str_detect(MS_Zoning, 'FS-RL') ~ 'FS-RL',
+                str_detect(MS_Zoning, 'RH') ~ 'RH',
+
+                TRUE ~ as.character('Other')))
+ 
+ames_test_final_2 <- ames_test_final_2 |> mutate(MS_Zoning_2 =
+                      case_when(
+                str_detect(MS_Zoning, 'RL') ~ 'RL',
+                str_detect(MS_Zoning, 'F-PRD') ~ 'F-PRD',
+                str_detect(MS_Zoning, 'F-VR') ~ 'F-VR',
+                str_detect(MS_Zoning, 'RM') ~ 'RM',
+                str_detect(MS_Zoning, 'UCRM') ~ 'UCRM',
+                str_detect(MS_Zoning, 'FS-RL') ~ 'FS-RL',
+                str_detect(MS_Zoning, 'RH') ~ 'RH',
+
+                TRUE ~ as.character('Other')))
+
+
+
+ames_recipe <- recipe(Sale_Price ~ ., data = ames_train_final_2) |>
+  step_dummy(MS_Zoning_2, one_hot = FALSE)
+
+
+
+ames_recipe_prepped <- prep(ames_recipe)
+
+ames_train_final_2 <- bake(ames_recipe_prepped, new_data = ames_train_final_2)
+
+ames_test_final_2 <- bake(ames_recipe_prepped, new_data = ames_test_final_2)
+
+ames_train_final_2 <- ames_train_final_2 |> select(-MS_Zoning)
+
+ames_test_final_2 <- ames_test_final_2 |> select(-MS_Zoning)
+
+
+######################## Bldg_Type ######################## 
+
+ames_train_final_2 <- ames_train_final_2 |> mutate(Bldg_Type_2 = 
+                      case_when(
+                        str_detect(Bldg_Type, 'Conv') ~ 'Fam_Conv',
+                        TRUE ~ as.character(Bldg_Type) 
+                    ))
+
+ames_test_final_2 <- ames_test_final_2 |> mutate(Bldg_Type_2 = 
+                      case_when(
+                        str_detect(Bldg_Type, 'Conv') ~ 'Fam_Conv',
+                        TRUE ~ as.character(Bldg_Type) 
+                    ))
+
+
+ames_recipe <- recipe(Sale_Price ~ ., data = ames_train_final_2) |>
+  step_dummy(Bldg_Type_2, one_hot = FALSE)
+
+ames_recipe_prepped <- prep(ames_recipe)
+
+ames_train_final_2 <- bake(ames_recipe_prepped, new_data = ames_train_final_2)
+
+ames_test_final_2 <- bake(ames_recipe_prepped, new_data = ames_test_final_2)
+# 
+ames_train_final_2 <- ames_train_final_2 |> select(-Bldg_Type)
+
+ames_test_final_2 <- ames_test_final_2 |> select(-Bldg_Type)
+
+
+######################## House_Style ######################## 
+
+
+
+ames_train_final_2 <- ames_train_final_2 |> mutate(House_Style_2 = 
+                      case_when(
+                str_detect(House_Style, '2.5.Fin') ~ 'Other',
+                str_detect(House_Style, '2.5.Unf') ~ 'Other',
+                str_detect(House_Style, '1.5.Unf') ~ 'Other',
+                TRUE ~ as.character(House_Style)))
+
+ames_test_final_2 <- ames_test_final_2 |> mutate(House_Style_2 = 
+                      case_when(
+                str_detect(House_Style, '2.5.Fin') ~ 'Other',
+                str_detect(House_Style, '2.5.Unf') ~ 'Other',
+                str_detect(House_Style, '1.5.Unf') ~ 'Other',
+                TRUE ~ as.character(House_Style)))
+
+
+
+ames_recipe <- recipe(Sale_Price ~ ., data = ames_train_final_2) |>
+  step_dummy(House_Style_2, one_hot = FALSE)
+
+ames_recipe_prepped <- prep(ames_recipe)
+
+ames_train_final_2 <- bake(ames_recipe_prepped, new_data = ames_train_final_2)
+
+ames_test_final_2 <- bake(ames_recipe_prepped, new_data = ames_test_final_2)
+# 
+ames_train_final_2 <- ames_train_final_2 |> select(-House_Style)
+
+ames_test_final_2 <- ames_test_final_2 |> select(-House_Style)
+
+######################## Roof_Matl ######################## 
+
+
+ames_train_final_2 <- ames_train_final_2 |> mutate(Roof_Matl_2 = 
+                      case_when(
+                str_detect(Roof_Matl, 'CompShg') ~ 'CompShg',
+                str_detect(Roof_Matl, 'Tar&Grv	') ~ 'Tar&Grv	',
+                str_detect(Roof_Matl, 'NoData') ~ 'NoData',
+                str_detect(Roof_Matl, 'WdShngl') ~ 'WdShngl',
+                str_detect(Roof_Matl, 'WdShake') ~ 'WdShake',
+
+                TRUE ~ as.character('Other')))
+
+ames_test_final_2 <- ames_test_final_2 |> mutate(Roof_Matl_2 = 
+                      case_when(
+                str_detect(Roof_Matl, 'CompShg') ~ 'CompShg',
+                str_detect(Roof_Matl, 'Tar&Grv	') ~ 'Tar&Grv	',
+                str_detect(Roof_Matl, 'NoData') ~ 'NoData',
+                str_detect(Roof_Matl, 'WdShngl') ~ 'WdShngl',
+                str_detect(Roof_Matl, 'WdShake') ~ 'WdShake',
+
+                TRUE ~ as.character('Other')))
+
+ames_recipe <- recipe(Sale_Price ~ ., data = ames_train_final_2) |>
+  step_dummy(Roof_Matl_2, one_hot = FALSE)
+
+ames_recipe_prepped <- prep(ames_recipe)
+
+ames_train_final_2 <- bake(ames_recipe_prepped, new_data = ames_train_final_2)
+
+ames_test_final_2 <- bake(ames_recipe_prepped, new_data = ames_test_final_2)
+# 
+ames_train_final_2 <- ames_train_final_2 |> select(-Roof_Matl)
+
+ames_test_final_2 <- ames_test_final_2 |> select(-Roof_Matl)
+
+######################## Exterior_1st ######################## 
+
+
+ames_train_final_2 <- ames_train_final_2 |> mutate(Exterior_1st_2 = 
+                      case_when(
+                str_detect(Exterior_1st, 'PreCast') ~ 'Other',
+                str_detect(Exterior_1st, 'BrkComm') ~ 'Other',
+                str_detect(Exterior_1st, 'Stucco') ~ 'Other',
+                str_detect(Exterior_1st, 'AsbShng') ~ 'Other',
+                str_detect(Exterior_1st, 'WdShing') ~ 'Other',
+                TRUE ~ as.character(Exterior_1st)))
+
+ames_test_final_2 <- ames_test_final_2 |> mutate(Exterior_1st_2 = 
+                      case_when(
+                str_detect(Exterior_1st, 'PreCast') ~ 'Other',
+                str_detect(Exterior_1st, 'BrkComm') ~ 'Other',
+                str_detect(Exterior_1st, 'Stucco') ~ 'Other',
+                str_detect(Exterior_1st, 'AsbShng') ~ 'Other',
+                str_detect(Exterior_1st, 'WdShing') ~ 'Other',
+                TRUE ~ as.character(Exterior_1st)))
+
+
+
+ames_recipe <- recipe(Sale_Price ~ ., data = ames_train_final_2) |>
+  step_dummy(Exterior_1st_2, one_hot = FALSE)
+
+ames_recipe_prepped <- prep(ames_recipe)
+
+ames_train_final_2 <- bake(ames_recipe_prepped, new_data = ames_train_final_2)
+
+ames_test_final_2 <- bake(ames_recipe_prepped, new_data = ames_test_final_2)
+# 
+ames_train_final_2 <- ames_train_final_2 |> select(-Exterior_1st)
+
+ames_test_final_2 <- ames_test_final_2 |> select(-Exterior_1st)
+
+######################## Heating ######################## 
+
+
+ames_recipe <- recipe(Sale_Price ~ ., data = ames_train_final_2) |>
+  step_dummy(Heating, one_hot = TRUE)
+
+ames_recipe_prepped <- prep(ames_recipe)
+
+ames_train_final_2 <- bake(ames_recipe_prepped, new_data = ames_train_final_2)
+
+ames_test_final_2 <- bake(ames_recipe_prepped, new_data = ames_test_final_2)
+
+
+######################## Mas_Vnr_Type ######################## 
+
+
+ames_train_final_2 <- ames_train_final_2 |> mutate(Mas_Vnr_Type_2 = 
+                      case_when(
+                str_detect(Mas_Vnr_Type, 'None') ~ 'None',
+                str_detect(Mas_Vnr_Type, 'BrkFace') ~ 'BrkFace',
+                str_detect(Mas_Vnr_Type, 'Stone') ~ 'Stone',
+                str_detect(Mas_Vnr_Type, 'NoData') ~ 'NoData',
+                TRUE ~ as.character('Other')))
+
+ames_test_final_2 <- ames_test_final_2 |> mutate(Mas_Vnr_Type_2 = 
+                      case_when(
+                str_detect(Mas_Vnr_Type, 'None') ~ 'None',
+                str_detect(Mas_Vnr_Type, 'BrkFace') ~ 'BrkFace',
+                str_detect(Mas_Vnr_Type, 'Stone') ~ 'Stone',
+                str_detect(Mas_Vnr_Type, 'NoData') ~ 'NoData',
+                TRUE ~ as.character('Other')))
+
+
+ames_recipe <- recipe(Sale_Price ~ ., data = ames_train_final_2) |>
+  step_dummy(Mas_Vnr_Type_2, one_hot = FALSE)
+
+ames_recipe_prepped <- prep(ames_recipe)
+
+ames_train_final_2 <- bake(ames_recipe_prepped, new_data = ames_train_final_2)
+
+ames_test_final_2 <- bake(ames_recipe_prepped, new_data = ames_test_final_2)
+# 
+ames_train_final_2 <- ames_train_final_2 |> select(-Mas_Vnr_Type)
+
+ames_test_final_2 <- ames_test_final_2 |> select(-Mas_Vnr_Type)
+
+######################## Foundation ######################## 
+
+ames_train_final_2 <- ames_train_final_2 |> mutate(Foundation_2 = 
+                      case_when(
+                str_detect(Foundation, 'PConc') ~ 'PConc',
+                str_detect(Foundation, 'CBlock') ~ 'CBlock',
+                str_detect(Foundation, 'BrkTil') ~ 'BrkTil',
+                str_detect(Foundation, 'Slab') ~ 'Slab',
+                TRUE ~ as.character('Other')))
+
+ames_test_final_2 <- ames_test_final_2 |> mutate(Foundation_2 = 
+                      case_when(
+                str_detect(Foundation, 'PConc') ~ 'PConc',
+                str_detect(Foundation, 'CBlock') ~ 'CBlock',
+                str_detect(Foundation, 'BrkTil') ~ 'BrkTil',
+                str_detect(Foundation, 'Slab') ~ 'Slab',
+                TRUE ~ as.character('Other')))
+
+ames_recipe <- recipe(Sale_Price ~ ., data = ames_train_final_2) |>
+  step_dummy(Foundation_2, one_hot = FALSE)
+
+ames_recipe_prepped <- prep(ames_recipe)
+
+ames_train_final_2 <- bake(ames_recipe_prepped, new_data = ames_train_final_2)
+
+ames_test_final_2 <- bake(ames_recipe_prepped, new_data = ames_test_final_2)
+# 
+ames_train_final_2 <- ames_train_final_2 |> select(-Foundation)
+
+ames_test_final_2 <- ames_test_final_2 |> select(-Foundation)
+
+######################## Sale_Type ######################## 
+
+
+ames_train_final_2 <- ames_train_final_2 |> mutate(Sale_Type_2 = 
+                      case_when(
+                str_detect(Sale_Type, 'COD') ~ 'Other',
+                str_detect(Sale_Type, 'Oth') ~ 'Other',
+                str_detect(Sale_Type, 'Con') ~ 'Other',
+                TRUE ~ as.character(Sale_Type)))
+
+ames_test_final_2 <- ames_test_final_2 |> mutate(Sale_Type_2 = 
+                      case_when(
+                str_detect(Sale_Type, 'COD') ~ 'Other',
+                str_detect(Sale_Type, 'Oth') ~ 'Other',
+                str_detect(Sale_Type, 'Con') ~ 'Other',
+                TRUE ~ as.character(Sale_Type)))
+
+ames_recipe <- recipe(Sale_Price ~ ., data = ames_train_final_2) |>
+  step_dummy(Sale_Type_2, one_hot = FALSE)
+
+ames_recipe_prepped <- prep(ames_recipe)
+
+ames_train_final_2 <- bake(ames_recipe_prepped, new_data = ames_train_final_2)
+
+ames_test_final_2 <- bake(ames_recipe_prepped, new_data = ames_test_final_2)
+
+ames_train_final_2 <- ames_train_final_2 |> select(-Sale_Type)
+
+ames_test_final_2 <- ames_test_final_2 |> select(-Sale_Type)
+
+
+
+
+```
+
+
+
+### Numerical columns
+
+```{r}
+ames2_train |> 
+  select(where(is.double)) |> 
+  colnames()
+```
+For the numerical columns, a different set of preprocessing steps was applied.
+
+We did not spend extensive time on EDA for the numerical columns because there were no missing values and it was determined that doing any type of preprocessing was that helpful.
+
+The main transformation done was applying a logarithmic scale to Sale_Price. There is also some small removal of outliers in some of the training runs but we also decided to remove the house with 88 rooms.
+
+```{r}
+ames_train_final_2 <- ames_train_final_2 |>   filter(TotRms_AbvGrd != 88)
+```
+
+
+
+## Feature Engineering & Feature Selection
+
+### Feature selection
+
+After the one-hot encoding we were left with many varibles so we had to get rid of the least important ones in order to keep the data and model as simple as possible.
+
+For this task, we used the Boruta feature selection algorithm, which is designed to identify which variables are truly important and which behave like random noise. Underneath there is a Random Forest model that decides significant variables by comparing them against "shadow" features, which are randomized versions of the original variables. It iteratively removes features that perform worse than the best shadow feature and confirms those that consistently outperform them.
+
+```{r}
+#| eval: false
+
+library(Boruta)
+
+set.seed(4)
+boruta_output <- Boruta(Sale_Price ~ ., data = ames_train_final_2, doTrace = 1)
+
+plot(boruta_output, cex.axis=.7, las=2, xlab="", main="Boruta Feature Importance")
+
+
+boruta_stats <- attStats(boruta_output)
+
+boruta_stats$Variable <- rownames(boruta_stats)
+
+boruta_stats <- boruta_stats[order(-boruta_stats$meanImp), ]
+
+
+```
+
+This code will return a dataframe with every column and a decision if it should be kept, deleted or in between. The result of the logarithm is the elimination of these variables
+
+```{r}
+
+ames_train_final_2 <- ames_train_final_2 |> select(-Exterior_1st_2_CBlock, -Exterior_1st_2_ImStucc,
+-Foundation_2_Other, -Heating_NoData, -Heating_OthA, -Heating_GasW, -Heating_OthW, -Heating_HeatPmp,
+-Heating_Wall, -Heating_Grav, -Heating_GasA, -Mas_Vnr_Type_2_Other, -Mas_Vnr_Type_2_NoData, -Pool_Area,
+-Exterior_1st_2_Other, -Bsmt_Fin_Pct, -Roof_Matl_2_NoData)
+
+ames_test_final_2 <- ames_test_final_2 |> select(-Exterior_1st_2_CBlock, -Exterior_1st_2_ImStucc,
+-Foundation_2_Other, -Heating_NoData, -Heating_OthA, -Heating_GasW, -Heating_OthW, -Heating_HeatPmp,
+-Heating_Wall, -Heating_Grav, -Heating_GasA, -Mas_Vnr_Type_2_Other, -Mas_Vnr_Type_2_NoData, -Pool_Area,
+-Exterior_1st_2_Other, -Bsmt_Fin_Pct, -Roof_Matl_2_NoData)
+```
+
+
+### Feature engineering
+
+Feature engineering was relatively simple across all models. Several derived variables that frequently proved useful are included in the following code.
+
+```{r}
+# Total and sum of baths
+ames_test_final_3 <- ames_test_final_2 |>
+  mutate(Bsmt_Baths = Bsmt_Full_Bath + 0.5*Bsmt_Half_Bath)
+
+ames_test_final_3 <- ames_test_final_3 |>
+  mutate(Total_Baths = Bsmt_Baths + Full_Bath + 0.5*Half_Bath)
+
+ames_test_final_3 <- ames_test_final_3 |> select(-Bsmt_Full_Bath, -Full_Bath,
+      -Half_Bath, -Bsmt_Half_Bath, -Garage_Cars, -ID)
+
+# Transforming the date to numeric
+ames_test_final_3 <- ames_test_final_3 |>
+  mutate(date_sold_numeric = Year_Sold + (Mo_Sold - 0.5) / 12) |>
+  select(-Year_Sold, -Mo_Sold)
+
+ames_test_final_3 <- ames_test_final_3 |>
+  mutate(
+    # 1. Total Square Footage (Inside + Outside)
+    Total_SF = Gr_Liv_Area + Total_Bsmt_SF + Garage_Area,
+    
+    # 2. Room size average
+    Avg_Room_Size = if_else(TotRms_AbvGrd > 0, Gr_Liv_Area / TotRms_AbvGrd, 0),
+    
+    # 4. Bath Ratio
+    Bath_to_Bed = Total_Baths / (Bedroom_AbvGr + 0.5)
+  )
+```
+
+```{r}
+#| echo: false
+ames_train_final_3 <- ames_train_final_2 |>
+  mutate(Bsmt_Baths = Bsmt_Full_Bath + 0.5*Bsmt_Half_Bath)
+
+ames_train_final_3 <- ames_train_final_3 |>
+  mutate(Total_Baths = Bsmt_Baths + Full_Bath + 0.5*Half_Bath)
+
+ames_train_final_3 <- ames_train_final_3 |> select(-Bsmt_Full_Bath, -Full_Bath,
+      -Half_Bath, -Bsmt_Half_Bath, -Garage_Cars, -ID)
+
+# Transforming the date to numeric
+ames_train_final_3 <- ames_train_final_3 |>
+  mutate(date_sold_numeric = Year_Sold + (Mo_Sold - 0.5) / 12) |>
+  select(-Year_Sold, -Mo_Sold)
+
+ames_train_final_3 <- ames_train_final_3 |>
+  mutate(
+    
+    Total_SF = Gr_Liv_Area + Total_Bsmt_SF + Garage_Area,
+    
+    Avg_Room_Size = if_else(TotRms_AbvGrd > 0, Gr_Liv_Area / TotRms_AbvGrd, 0),
+    
+    Bath_to_Bed = Total_Baths / (Bedroom_AbvGr + 0.5)
+  )
+
+```
+
+
+## Model Tuning & Performance Metrics
+
+Once the EDA, processing and feature engineering was done the next step was to train a model and start making predictions. 
+
+Having previous experience with machine learning models, our first approach was to use XGBoost, a widely recognized high-performance boosting algorithm. This model was selected because of its reputation and because during the EDA just to test we trained one with the basic hyperparameters and only the numerical columns. This first test earned a 0.121 on the public score and 0.13 on the private test which would have put us above the baseline already but there was a lot left to explore. 
+
+The next code cell was used to train the XGBoost model with the basic parameters but the data was preprocessed.   
+
+```{r}
+
+ames2_train_num_final <- ames_train_final_3
+
+X_train <- as.matrix(ames2_train_num_final |> select(-Sale_Price))
+y_train <- ames2_train_num_final$Sale_Price
+
+dtrain <- xgb.DMatrix(data = X_train, label = y_train)
+
+######################## Cross-Validation ######################## 
+
+cv_results <- xgb.cv(
+  data = dtrain,
+  nrounds = 200,
+  nfold = 5,
+  showsd = TRUE,    
+  print_every_n = 20,
+  early_stopping_rounds = 20,
+  maximize = FALSE
+)
+
+best_cv_rmse <- min(cv_results$evaluation_log$test_rmse_mean)
+cat("Best CV RMSE: ", best_cv_rmse, "\n")
+
+eval_log <- cv_results$evaluation_log
+
+best_iter <- ifelse(
+  is.null(cv_results$best_iteration),
+  200,  
+  cv_results$best_iteration
+)
+
+
+######################## Final Train ######################## 
+
+# Training of the final model using the best iteration
+xgb_model <- xgb.train(
+  data = dtrain,
+  nrounds = best_iter,
+  watchlist = list(train = dtrain),
+  print_every_n = 50
+)
+
+######################## Predict & Stats ######################## 
+preds <- predict(xgb_model, dtrain)
+train_rmse <- sqrt(mean((y_train - preds)^2))
+
+cat("Training RMSE: ", train_rmse, "\n")
+cat("Cross-Validation RMSE: ", best_cv_rmse, "\n")
+```
+This best model only resulted on a 0.116 on public and a 0.123 on the private which was an improvement but not as much as we expected compared to the other test. 
+
+```{r}
+#| echo: false
+ggplot(eval_log, aes(x = iter)) +
+  geom_line(aes(y = train_rmse_mean, linetype = "Train RMSE")) +
+  geom_line(aes(y = test_rmse_mean, linetype = "CV RMSE")) +
+  labs(
+    title = "Train vs Cross-Validation RMSE",
+    x = "Number of Trees (Iterations)",
+    y = "RMSE",
+    linetype = "Legend"
+  ) +
+  theme_minimal()
+
+```
+
+Here we see the train and CV RMSE for a training run of one XGBoost and how drastically the lines split very early on. This is a very clear example of overfitting in a model.
+
+
+Once the preprocessing and feature engineering was done the next step to improve the score was the hyperparameter search. For this task h2o was used. 
+
+::: {.callout-note appearance="simple"}
+
+## Note
+
+The timeline for the use of h2o is different from the displayed on this report but for the sake of readability it is going to be kept like this. In the actual timeline, we very frequently jumped around from one library to the other but it will be kept like this because we wanted to organize the report thematically rather than chronologically, in actuality Autokeras was the first use of an AutoML library, then came h2o and after a few tries then came the h2o grid for the XGBoost.
+
+:::
+
+AI was used for the creation of this next code.
+```{r}
+#| eval: false
+
+h2o.init(nthreads = -1)
+
+train_h2o <- as.h2o(ames_train_final_2)
+
+y <- "Sale_Price"
+x <- setdiff(names(train_h2o), y)
+
+
+
+hyper_params <- list(
+  ntrees = c(500,750, 1000, 1250), 
+  max_depth = c(2, 3, 4, 5, 6), 
+  learn_rate = c(0.01, 0.025, 0.05, 0.075),  
+  sample_rate = c( 0.7, 0.8), 
+  col_sample_rate = c(0.4, 0.6, 0.8), 
+  reg_lambda = c(0.01, 0.1, 1, 10, 100), 
+  reg_alpha = c(0.1, 0.5, 1, 5),        
+  min_rows = c(1,3, 5)
+  )
+
+# 3. Enhanced Search Criteria
+search_criteria <- list(
+  strategy = "RandomDiscrete",
+  max_runtime_secs = 7200,             
+  seed = 123,
+  stopping_metric = "RMSE",            
+  stopping_tolerance = 0.0001,         
+  stopping_rounds = 5
+)
+
+# 4. Launch the Grid Search
+xgb_grid <- h2o.grid(
+  algorithm = "xgboost",
+  grid_id = "robust_xgboost_grid_2",
+  x = x, y = y,
+  training_frame = train_h2o,
+  nfolds = 5,                       
+  seed = 123,
+  hyper_params = hyper_params,
+  search_criteria = search_criteria,
+  
+  stopping_rounds = 5,
+  stopping_metric = "RMSE",
+  stopping_tolerance = 0.001
+)
+
+# 5. Sort by Cross-Validation RMSE (the "True" performance)
+grid_perf <- h2o.getGrid(
+  grid_id = "robust_xgboost_grid_2",
+  sort_by = "rmse",
+  decreasing = FALSE
+)
+
+print(grid_perf)
+
+# 6. Grab the best model based on CV performance
+best_model <- h2o.getModel(grid_perf@model_ids[[1]])
+
+# 7. Final Check: Compare Train vs. CV performance
+cat("Best Model Training RMSE: ", h2o.rmse(best_model, train = TRUE), "\n")
+cat("Best Model CV RMSE:       ", h2o.rmse(best_model, xval = TRUE), "\n")
+
+```
+
+This code ran on a Kaggle notebook for two hours until it gave the best output. The end result was a 0.123 public score and a 0.121 private score. The results were disappointing so we looked in another direction. 
+
+
+### AutoML 
+
+This exploration began when one of us remembered hearing about a Google service that allowed users to upload training and test data and receive predictions generated by an internal model. After searching online, we discovered Google AutoML. After a few hours of trying we could get the service to load the dataset because of a permission error. After encountering some issues we asked an LLM for alternatives that could run on our computers. It gave a few options: Autokeras and h2o.
+
+#### Autokeras
+
+Autokeras is a Python library that acts like an "autopilot" for deep learning. It automatically searches for the best neural network architecture and fine-tunes the hyperparameters so you don't have to design the model manually. This was perfect, it meant we didn't have to manually check a lot of neural networks in order to find the best one that gave the best predictions.
+
+
+The code used for that training was the next one. Most of it is omitted since the preprocessing is the same as in R just changed to python and the prediction is taking the best model and making it do predictions on test.csv. AI was also used in this code due to the unfamiliarity with the library.
+```{python}
+#| eval: false
+#| python.reticulate: FALSE
+
+X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42)
+
+X_train_np = X_train.to_numpy()
+y_train_np = y_train.to_numpy().astype('float32')
+X_test_np = X_test.to_numpy()
+y_test_np = y_test.to_numpy().astype('float32')
+
+
+reg = ak.StructuredDataRegressor(
+    max_trials=100, 
+    overwrite=True, 
+    tuner='bayesian',
+    project_name='ames_housing'
+)
+
+
+reg.fit(
+    X_train_np, 
+    y_train_np, 
+    epochs=500, 
+    validation_split=0.2
+)
+
+
+performance = reg.evaluate(X_test_np, y_test_np)
+print(f"Model Performance (Mean Squared Error): {performance}")
+
+predictions = reg.predict(X_test_np)
+```
+
+
+The first test with only 10 trials and 500 epochs per trial got a 0.22 and 0.24 on the public and private score respectively. Seeing the potential and not being discourage by this initial result we let it run for 100 trials. This returned a 0.188 and 0.186 scores, they were not very far but they were worse than the xgboost predictions. 
+
+
+#### H2o
+
+Now it was the turn to use h2o to its full potential. For this, with the help of an LLM we set up a code to run for 2 hours in order to find the best model or selection of model with the purpose of getting the best prediction possible.
+  
+```{r}
+#| eval: false
+
+library(h2o)
+
+h2o.init(nthreads = -1)
+
+set.seed(123)
+train_idx <- sample(1:nrow(ames_train_final_2), 0.8 * nrow(ames_train_final_2))
+
+# Create the local data frames
+local_train <- ames_train_final_2[train_idx, ]
+local_test  <- ames_train_final_2[-train_idx, ]
+
+train_h2o <- as.h2o(local_train)
+test_h2o  <- as.h2o(local_test)
+
+y <- "Sale_Price"
+x <- setdiff(names(train_h2o), y)
+
+aml <- h2o.automl(x = x, y = y,
+                  training_frame = train_h2o,
+                  max_runtime_secs = 7200,
+                  # We decided to skip this since it took up most of the time and 
+                  # Autokeras does something very similar
+                  exclude_algos = c("DeepLearning"), 
+                  sort_metric = "RMSLE", 
+                  nfolds = 10,               
+                  seed = 123)
+
+
+lb <- aml@leaderboard
+print(lb, n = nrow(lb))
+
+preds <- h2o.predict(aml@leader, test_h2o)
+
+perf <- h2o.performance(aml@leader, test_h2o)
+print(h2o.mae(perf))
+
+```
+
+Next we will see the top of the leaderboard with their respective scores. 
+
+```{r}
+#| echo: false
+
+leaderboard_data <- data.frame(
+  model_id = c(
+    "StackedEnsemble_AllModels_4",
+    "StackedEnsemble_BestOfFamily_7",
+    "StackedEnsemble_BestOfFamily_6",
+    "StackedEnsemble_BestOfFamily_4",
+    "StackedEnsemble_AllModels_5",
+    "XGBoost_Search_Grid_4"
+  ),
+  rmsle = c(0.1134, 0.1155, 0.1159, 0.1167, 0.1173, 0.1191),
+  rmse  = c(24174.96, 25050.14, 24933.80, 24989.40, 24977.40, 25969.03),
+  mse   = c(584428730, 627509526, 621694182, 624470160, 623870548, 674390317),
+  mae   = c(13196.60, 13892.12, 13638.45, 13708.85, 13378.69, 14270.96)
+)
+
+leaderboard_data |>
+  gt() |>
+  tab_header(
+    title = md("**H2O AutoML Leaderboard**"),
+    subtitle = "Ames Housing Price Prediction Results"
+  ) |>
+  cols_label(
+    model_id = "Model Architecture",
+    rmsle = "RMSLE",
+    rmse = "RMSE",
+    mse = "MSE",
+    mae = "MAE"
+  ) |>
+  fmt_number(columns = c(rmse, mae), decimals = 2) |>
+  fmt_number(columns = mse, decimals = 0, use_seps = TRUE) |>
+  tab_options(
+    heading.align = "left",
+    column_labels.background.color = "#f2f2f2",
+    table.width = px(800)
+  )
+
+```
+
+The winner by a margin are the Stacked Ensemble models. A Stacked Ensemble is essentially a "model of models". It first trains many different algorithms, such as XGBoost and Random Forest, and then uses a final "meta-model" to learn how to combine their individual predictions. By weighing the strengths and weaknesses it combines the predictions, the ensemble almost always achieves higher accuracy than any single model could on its own.
+
+The top model in this table was composed of 293 mini-models that worked together. Out of all of our trials the best model achieved a 0.11646 and 0.12989 scores on Kaggle. This was a step on the right direction.
+
+#### Autogluon
+
+Seeing the results we were not satisfied enough so we researched into AutoML libraries available, the one recommended by most was Autogluon. Similar to h2o and Autokeras, Autogluon is an Automated Machine Learning library. It is used in Pyhton and specializes in "multi-layer stack ensembling", which means it trains multiple models types simultaneously and then teaches a final model how to intelligently blend their predictions for maximum accuracy. The good thing that it does that nor Autokeras or h2o do is the automation of complex tasks like feature engineering, hyperparameter tuning and model selection. With this you simply load your data and after some time it outputs the best model it could find.
+
+Like with other libraries none of us had worked before, the following code was written with the help of an AI.
+
+```{python}
+#| eval: false
+
+train_df = pd.read_csv("train.csv")
+test_df = pd.read_csv("test.csv")
+
+# Simple data processing of categorical columns to remove extreme outliers.
+# The specific numbers come for the value equal to Q3 + 1.5*IQR
+# There were no values in Q1 - 1.5*IQR
+
+train_df = train_df[train_df.Sale_Price < 348750.0]
+train_df = train_df[train_df.Gr_Liv_Area < 2735.0]
+
+def engineer_features(df):
+    df = df.copy()
+    df['Total_SF'] = df['Gr_Liv_Area'] + df['Total_Bsmt_SF']
+    df['House_Age'] = df['Year_Sold'] - df['Year_Built']
+    df['Bsmt_Baths'] = df['Bsmt_Full_Bath'] + 0.5 * df['Bsmt_Half_Bath']
+    df['Total_Baths'] = df['Bsmt_Baths'] + df['Full_Bath'] + 0.5 * df['Half_Bath']
+    df['Bath_to_Bed'] = df['Total_Baths'] / (df['Bedroom_AbvGr'] + 0.5)
+  
+    return df
+
+train_processed = engineer_features(train_df)
+test_processed = engineer_features(test_df)
+# ---------------------------------------------------------
+# 3. Handle the Target Metric (Log Transformation)
+# ---------------------------------------------------------
+
+train_processed['Log_Sale_Price'] = np.log1p(train_processed['Sale_Price'])
+
+train_data = train_processed.drop(columns=['Sale_Price', 'ID'])
+test_data = test_processed.drop(columns=['ID'])
+# ---------------------------------------------------------
+# 4. Train AutoGluon with GPU and Best Quality
+# ---------------------------------------------------------
+print("Starting AutoGluon Training...")
+
+save_path = '/kaggle/working/my_ag_model'
+predictor = TabularPredictor(
+    label='Log_Sale_Price', 
+    eval_metric='root_mean_squared_error',
+    problem_type='regression',
+    path=save_path
+)
+# Fit the models
+predictor.fit(
+    train_data=train_data,
+    presets='best_quality', 
+    time_limit=3600,        
+    verbosity=2             
+)
+```
+
+It is important to mention that although Autogluon on its own does some feature engineering we found that adding some simple columns ourselves worked better. We also experimented with more complex manual feature engineering but it had worse results than a simpler approach. Also putting the price on a logarithmic scale was helpful so it was kept.
+
+From the start the models were very good, the very first one delivered a 0.10958, which was the best score at the moment. For each iteration of the training we changed something, increasing time, changing the evaluation metric, creating a more complex feature engineering... it didn't help. We trained succesfully 16 variations of the code ranging from 1 to 4 hours but none performed better than the first model.
+
+#### Failed experiments
+
+With all the time researching and talking to a LLM we wondered if a transformer was a good idea to try and train for this purpose. ChatGPT recommended to use TabNet [@arik2021tabnet] for this purpose. TabNet is a deep learning architecture that was built to handle tablular data, which fits our use case well. By incorporating the same "attention" principles that revolutionized AI following the 2017 "Attention Is All You Need" paper that introduced the transformer architecture [@vaswani2017attention]. The model focuses on the most significant predictors while filtering out irrelevant noise. It also mimics the process of deciding like a gradient-boosted tree that as we saw before got good results. 
+
+The following code was made with the help of a LLM to train the TabNet to our goal.
+```{python}
+#| eval: false
+
+kf = KFold(n_splits=5, shuffle=True, random_state=42)
+
+def objective(trial):
+    params = {
+        "n_d": trial.suggest_int("n_d", 8, 64, step=8),
+        "n_a": trial.suggest_int("n_a", 8, 64, step=8),
+        "n_steps": trial.suggest_int("n_steps", 3, 8),
+        "gamma": trial.suggest_float("gamma", 1.2, 2.0),
+        "n_independent": trial.suggest_int("n_independent", 1, 4),
+        "n_shared": trial.suggest_int("n_shared", 1, 4),
+        "cat_emb_dim": trial.suggest_int("cat_emb_dim", 1, 4),
+        "lambda_sparse": trial.suggest_float("lambda_sparse", 1e-6, 1e-3, log=True),
+    }
+
+    lr = trial.suggest_float("lr", 1e-3, 8e-3, log=True)
+    fold_log_rmses = []
+
+    for fold, (train_idx, valid_idx) in enumerate(kf.split(X)):
+        X_train, X_valid = X[train_idx], X[valid_idx]
+        y_train, y_valid = y_log[train_idx], y_log[valid_idx]
+
+        model = TabNetRegressor(
+            **params,
+            cat_idxs=cat_idxs,
+            cat_dims=cat_dims,
+            optimizer_fn=torch.optim.Adam,
+            optimizer_params=dict(lr=lr),
+            scheduler_fn=torch.optim.lr_scheduler.StepLR,
+            scheduler_params={"step_size":50, "gamma":0.9},
+            mask_type="entmax",
+            verbose=0
+        )
+
+        model.fit(
+            X_train=X_train,
+            y_train=y_train.reshape(-1, 1),
+            eval_set=[(X_valid, y_valid.reshape(-1, 1))],
+            eval_metric=["rmse"],
+            max_epochs=150,
+            patience=20,
+            batch_size=1024,
+            virtual_batch_size=128,
+            num_workers=0,
+            drop_last=False
+        )
+
+
+        current_fold_rmse = model.history['val_0_rmse'][-1]
+        fold_log_rmses.append(current_fold_rmse)
+
+        trial.report(current_fold_rmse, fold)
+
+        
+        if trial.should_prune():
+            raise optuna.exceptions.TrialPruned()
+
+    return np.mean(fold_log_rmses)
+
+
+# ======================================================
+# Run Optuna
+# ======================================================
+
+study = optuna.create_study(
+    direction="minimize", 
+    pruner=optuna.pruners.MedianPruner(n_warmup_steps=1) 
+    # n_warmup_steps is the number of folds to complete before pruning kicks in
+)
+
+study.optimize(objective, n_trials=30)
+print("Best parameters:")
+print(study.best_trial.params)
+```
+
+The results were bad, 0.337 public score and 0.312 private score are expected of a model with mismatched columns between train and test. Turns out it wasn't anything in the code, it was the data. Very modern transformers are trained on the whole of the internet and now are expanding to digitalizing physical books since they need more data. Although our model is not exactly a transformer less than 4,000 observations proved insufficient for the model to capture the complex patterns required for good predictions.
+
+### Final best submissions
+
+Whether it is the stack ensemble or the Autogluon we know that combining different models leads to better results. In an attempt of creativity one of us decided to combine the best results from two different set of models and do a simple mean, the idea was to create a very simple ensemble of good performing attempts to see whether that resulted in a better performance. The results were remarkable.  
+
+In the first attempt we combined a 0.11606 simple xgboost as seen before and a 0.11646 from the stack ensemble. The result:
+0.1128 public and 0.123 private score. Interestingly or possibly due to randomness the combination was way better that anything we had tried at that point.
+
+
+::: {.callout-note appearance="simple"}
+
+## Note
+
+This combination was done before any Autogluon model was trained, so at the time the best score was a 0.1160.
+:::
+
+
+Continuing on that road we achieve even better results, the next ensemble got down to 0.111 public score. Then we got a ensemble with less preprocessing down to 0.11059, that combined with the 0.111 resulted in a 0.10892, a big jump. When we started experimenting with autogluon the best we got as mentioned was a 0.10958. Because the manual ensemble keep delivering great results we decided to do it again. This ended up being the second best public score we achieved with 0.10766, the private score got to around 0.116 which is very good.  
+
+For our final submission we decided that the manual ensemble was too good to be true so we select that one and a combination of LGM and XGB with Optuna hyperparameter search, we didn't have space to talk about but the code looked very similar to what was done with Autogluon.
+
+Looking at our private scores in order we saw that the best performing prediction was the first ever training of an Autogluon. The score got to 0.10958 public and 0.11478 private which was 0.00223 better than the best score out of the two final submissions selected. Before the deadline closed we tried to replicate without success the submission from the first training run but its amazing performance can only be attributed to a lucky seed. That same thing happened to the first XGBoost that got 0.11606. 
+
+To avoid this we should have done seed averaging.
+
+
+## Interpretations and Discussion
+
+Although we used many models with many different architectures and approaches there were some common points among them: the variables they looked at. In the next graph are the average Shap values for the XGBoost model that was trained before.
+
+```{r}
+#| echo: false
+
+X_train <- as.matrix(ames_train_final_3[, setdiff(names(ames_train_final_3), "Sale_Price")])
+
+shap_values <- shap.values(xgb_model = xgb_model, X_train = X_train)
+
+shap_long <- shap.prep(xgb_model , X_train = X_train)
+
+```
+
+```{r}
+#| echo: false
+
+importance_df <- data.frame(
+  Feature = names(shap_values$mean_shap_score),
+  Importance = shap_values$mean_shap_score) |>
+  arrange(desc(Importance)) |>
+  slice_head(n = 20) 
+
+
+ggplot(importance_df, aes(x = reorder(Feature, Importance), y = Importance)) +
+  geom_col(fill = "steelblue") +
+  coord_flip() + 
+  theme_minimal() +
+  labs(
+    title = "Global Feature Importance (SHAP)",
+    subtitle = "Top 20 features based on their average impact on model output",
+    x = NULL,
+    y = "Mean(|SHAP Value|)"
+  ) +
+  theme(
+    plot.title = element_text(face = "bold", size = 14),
+    axis.text.y = element_text(size = 10)
+  )
+
+
+```
+
+The feature importance analysis shows that several of the engineered features played an important role in the final predictions. In particular, three of the top four variables are related to the area of the house, confirming that the amount of livable space is one of the strongest determinants of property value. Other engineered variables, such as Bath_to_Bed, also appear among the most influential predictors. This supports the idea that feature engineering can significantly improve model performance. However, it also highlights the need to keep feature engineering under control, as adding too many derived features may introduce noise and reduce model performance.
+
+Regarding model choice, ensemble methods clearly performed the best. Different model types focus on different aspects of the data, allowing them to capture complementary patterns. When combined, these models produce more robust predictions than any single model could achieve on its own. Despite their strong performance, the models also have limitations. The predictions rely heavily on structural characteristics such as area measurements and ratios derived from them, while more abstract features that may be important to human buyers such as zoning classification, dwelling style, or construction materials, these appear to have less influence in the final model.
+
+Finally, the relatively small size of the dataset, with fewer than 4,000 observations, increases the risk of overfitting. Because the models repeatedly encounter the same observations during training, they may learn patterns that do not generalize well to unseen data. This could help explain the differences observed between the public and private leaderboard scores.
+
+
+
